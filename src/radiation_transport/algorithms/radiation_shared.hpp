@@ -15,6 +15,7 @@
 // This file was made in part with generative AI.
 
 // C++ headers
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
@@ -118,31 +119,21 @@ inline bool AddCouplingParams(ParameterInput *pin, Params &params) {
 
 //----------------------------------------------------------------------------------------
 //! \fn void AddCouplingUtils
-//! \brief Build the Rusanov flux and temperature root-find utility structs (only
-//! populated when coupling is enabled) and store them.
+//! \brief Build the temperature root-find utility struct (only populated when coupling
+//! is enabled) and store it.
 inline void AddCouplingUtils(ParameterInput *pin, Params &params, const bool coupling) {
-  FluxUtils futils;
   RootUtils rutils;
   if (coupling) {
-    // Flux params
-    const Real beta_default = (do_angular_fluxes) ? 0.0 : 1.0;
-    futils.beta = pin->GetOrAddReal(
-        radiation_block, "beta", beta_default,
-        "Coefficient weighting the local optical depth for the Rusanov flux");
-    futils.taumax =
-        pin->GetOrAddReal(radiation_block, "taumax", std::numeric_limits<Real>::max(),
-                          "Optical depth max used in Rusanov flux");
-    PARTHENON_REQUIRE(futils.taumax > 0.0, "Tau max must be > 0!");
     // Root find params
-    rutils.tol = pin->GetOrAddReal(radiation_block, "troot_tol", 1.0e-8,
-                                   "Tolerance for non-linear temperature root find ");
+    rutils.tol = pin->GetOrAddReal(
+        radiation_block, "troot_tol", 1.0e-8,
+        "Relative temperature tolerance for non-linear temperature root find");
     rutils.titer = pin->GetOrAddInteger(
         radiation_block, "troot_max_iter", 25,
         "Maximum #iter permitted for non-linear temperature root find");
     PARTHENON_REQUIRE(rutils.tol > 0.0, "Temp rootfind tolerance must be > 0!");
     PARTHENON_REQUIRE(rutils.titer > 0, "Temp rootfind iterations must be > 0!");
   }
-  params.Add("flux_utils", futils);
   params.Add("root_utils", rutils);
 }
 
@@ -151,15 +142,30 @@ inline void AddCouplingUtils(ParameterInput *pin, Params &params, const bool cou
 //! \brief Construct the requested angular mesh (geodesic or latlon), store it and the
 //! "angular_mesh" selector, and return the number of angles.
 inline int AddAngularMesh(ParameterInput *pin, Params &params) {
+  // Angular resolution
+  const int nlevel = pin->GetOrAddInteger(
+      radiation_block, "nlevel", 1,
+      "Angular resolution: geodesic nangles = 10*nlevel^2 + 2; lat-lon "
+      "uses nangles = 2*nlevel in 1D spherical, 4*nlevel^2 in RZ, 8*nlevel^2 otherwise");
+  params.Add("nlevel", nlevel);
+
+  // Angular mesh (curvilinear coordinates require the lat-lon mesh, whose angular flux
+  // edges chain along the angular drift, see AngularWeight)
+  constexpr bool curvilinear = parthenon::IsCoord<parthenon::UniformCylindrical>() ||
+                               parthenon::IsCoord<parthenon::UniformSpherical>();
+  const std::string default_amesh = curvilinear ? "latlon" : "geodesic";
   const std::string amesh =
-      pin->GetOrAddString(radiation_block, "angular_mesh", "geodesic",
-                          "Choose which angular mesh to use for SN");
+      pin->GetOrAddString(radiation_block, "angular_mesh", default_amesh,
+                          "Choose which angular mesh to use for SN (latlon only in "
+                          "curvilinear coordinates)");
+  PARTHENON_REQUIRE(!(curvilinear) || (amesh == "latlon"),
+                    "Curvilinear coordinates require the latlon angular mesh");
   params.Add("angular_mesh", amesh);
+  const bool fv_fix = pin->GetOrAddBoolean(
+      radiation_block, "fv_fix", true,
+      "Compute solid-angle-averaged (i.e., FV) unit normals on the angular mesh");
   int nangles = 0;
   if (amesh == "geodesic") {
-    const int nlevel = pin->GetOrAddInteger(
-        radiation_block, "nlevel", 1,
-        "For geodesic grid, set nlevel, where nangles=10*nlevel^2 + 2");
     const int rotate =
         pin->GetOrAddInteger(radiation_block, "rotate_geo", 1,
                              "0: do not rotate geodesic grid, 1: automatically rotate "
@@ -173,21 +179,25 @@ inline int AddAngularMesh(ParameterInput *pin, Params &params) {
         pin->GetOrAddReal(radiation_block, "ppole", qnan,
                           "Psi rotation angle for manual geodesic grid rotation");
     std::shared_ptr<GeodesicGrid> prgeo =
-        std::make_unique<GeodesicGrid>(nlevel, rotate, zpole, ppole);
+        std::make_unique<GeodesicGrid>(nlevel, rotate, zpole, ppole, fv_fix);
     params.Add("geodesic_grid", prgeo);
     nangles = prgeo->nangles;
   } else if (amesh == "latlon") {
-    const int ntheta = pin->GetOrAddInteger(radiation_block, "ntheta", 8,
-                                            "For latlon grid, number of latitude bins");
-    const int nphi = pin->GetOrAddInteger(radiation_block, "nphi", 16,
-                                          "For latlon grid, number of longitude bins");
-    std::shared_ptr<LatLonGrid> prlatlon = std::make_unique<LatLonGrid>(ntheta, nphi);
+    std::shared_ptr<LatLonGrid> prlatlon = std::make_unique<LatLonGrid>(nlevel, fv_fix);
     params.Add("latlon_grid", prlatlon);
     nangles = prlatlon->nangles;
   } else {
     PARTHENON_THROW("Invalid angular mesh choice!");
   }
   params.Add("nangles", nangles);
+
+  // Angular edge upwind weights along the lat-lon chains (see AngularWeight), which are
+  // unique on chains but not on the geodesic grid, whose angular flux edges form cycles
+  // (the geodesic grid is hence not allowed in curvilinear coordinates, see above)
+  params.Add("chain_length",
+             (amesh == "latlon")
+                 ? params.Get<std::shared_ptr<LatLonGrid>>("latlon_grid")->chain_length
+                 : 0);
   return nangles;
 }
 
@@ -224,6 +234,49 @@ inline int AddGroupStructure(StateDescriptor *materials, Params &params) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn void AddMixFrac
+//! \brief Store the phenomenological opacity mixing parameter.  mix_frac in [0,1]
+//! interpolates the multi-material extinction coefficient between the Amagat closure
+//! (mix_frac = 0, each material at its intrinsic density rho_m weighted by its volume
+//! fraction f_m) and the homogeneous closure (mix_frac = 1, each material evaluated at
+//! the partial density f_m*rho_m).
+inline void AddMixFrac(ParameterInput *pin, Params &params) {
+  const Real mix_frac = pin->GetOrAddReal(
+      radiation_block, "mix_frac", 0.0,
+      "Phenomenological opacity mixing parameter in [0,1] interpolating between the "
+      "Amagat (0) and homogeneous (1) opacity closures");
+  PARTHENON_REQUIRE(mix_frac >= 0.0 && mix_frac <= 1.0, "mix_frac must be in [0,1]!");
+  params.Add("mix_frac", mix_frac);
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn void AddOpacFloors
+//! \brief Store the density/temperature floors applied to opacity evaluations.
+inline void AddOpacFloors(ParameterInput *pin, Params &params) {
+  const Real opac_rho_min =
+      pin->GetOrAddReal(radiation_block, "opac_rho_min", 0.0,
+                        "Density floor [g/cc] for opacity evaluations");
+  const Real opac_temp_min =
+      pin->GetOrAddReal(radiation_block, "opac_temp_min", 0.0,
+                        "Temperature floor [K] for opacity evaluations");
+  const Real opac_rho_max = pin->GetOrAddReal(
+      radiation_block, "opac_rho_max", std::numeric_limits<Real>::infinity(),
+      "Density ceiling [g/cc] for opacity evaluations");
+  const Real opac_temp_max = pin->GetOrAddReal(
+      radiation_block, "opac_temp_max", std::numeric_limits<Real>::infinity(),
+      "Temperature ceiling [K] for opacity evaluations");
+  PARTHENON_REQUIRE(opac_rho_min >= 0.0, "opac_rho_min must be >= 0!");
+  PARTHENON_REQUIRE(opac_temp_min >= 0.0, "opac_temp_min must be >= 0!");
+  PARTHENON_REQUIRE(opac_rho_max > opac_rho_min, "opac_rho_max must be > opac_rho_min!");
+  PARTHENON_REQUIRE(opac_temp_max > opac_temp_min,
+                    "opac_temp_max must be > opac_temp_min!");
+  params.Add("opac_rho_min", opac_rho_min);
+  params.Add("opac_temp_min", opac_temp_min);
+  params.Add("opac_rho_max", opac_rho_max);
+  params.Add("opac_temp_max", opac_temp_max);
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn void AddFixedPgenOpac
 //! \brief Store the flag that fixes opacities to the values set in the ProblemGenerator.
 inline void AddFixedPgenOpac(ParameterInput *pin, Params &params) {
@@ -251,6 +304,8 @@ inline SharedParams AddSharedParams(ParameterInput *pin, StateDescriptor *materi
   ConfigOption::AddUnitUtils(pin, params);
   const bool coupling = ConfigOption::AddCouplingParams(pin, params);
   ConfigOption::AddCouplingUtils(pin, params, coupling);
+  ConfigOption::AddMixFrac(pin, params);
+  ConfigOption::AddOpacFloors(pin, params);
   ConfigOption::AddFixedPgenOpac(pin, params);
   SharedParams shared;
   shared.nangles = ConfigOption::AddAngularMesh(pin, params);

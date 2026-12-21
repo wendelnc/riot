@@ -22,10 +22,12 @@
 // This file was made in part with generative AI.
 
 // C++ includes
+#include <array>
 #include <limits>
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -39,6 +41,8 @@
 #include <utils/error_checking.hpp>
 
 // Riot includes
+#include "microphysics/eos_riot.hpp"
+#include "microphysics/opacity_models.hpp"
 #include "radiation_transport/angular_grids/angular_grid_utils.hpp"
 #include "riot_utils/riot_loops.hpp"
 #include "variables.hpp"
@@ -67,19 +71,12 @@ DNAME(r1);
 DNAME(a0);
 DNAME(ro);
 // Jacobi MeshData Registers
-DNAME(ropac);
 DNAME(rbase);
 DNAME(riter);
 DNAME(rout);
 DNAME(ubase);
 } // namespace container_names
 #undef DNAME
-
-//----------------------------------------------------------------------------------------
-// ...Flux stencils
-enum class FluxType { hll, upwind, null };
-// ...Mean types
-enum class StencilType { minimum, harmonic, arithmetic, null };
 
 //----------------------------------------------------------------------------------------
 //! \fn  int GI
@@ -114,13 +111,8 @@ GetRadPackage(const parthenon::Packages_t &packages) {
 
 //----------------------------------------------------------------------------------------
 // Utility structs
-struct FluxUtils {
-  Real beta = 0.0;   // constant multiplying tauc for constructing Rusanov flux
-  Real taumax = 0.0; // tau max for Rusanov flux stability
-};
-
 struct RootUtils {
-  Real tol = 0.0; // coupling tolerance for advanced temperature
+  Real tol = 0.0; // relative temperature tolerance for advanced temperature
   int titer = 0;  // max #iter for advanced temp root find
 };
 
@@ -132,20 +124,159 @@ struct UnitUtils {
 };
 
 //----------------------------------------------------------------------------------------
-//! \fn  Real OpacityStencil
-//! \brief Combines two neighboring opacities into a face value (minimum, harmonic, or
-//! arithmetic mean) for the Rusanov flux optical-depth weighting
-template <StencilType ST = StencilType::minimum>
-KOKKOS_FORCEINLINE_FUNCTION static Real OpacityStencil(const Real val1, const Real val2) {
-  if constexpr (ST == StencilType::minimum) {
-    return std::min(val1, val2);
-  } else if constexpr (ST == StencilType::harmonic) {
-    const Real sum = val1 + val2;
-    return (sum == 0.0) ? 0.0 : 2.0 * val1 * val2 / sum;
-  } else if constexpr (ST == StencilType::arithmetic) {
-    return 0.5 * (val1 + val2);
+//! \struct CoupledFields
+//! \brief Fluid fields the radiation exchanges energy with, selected by the temperature
+//! type: the bulk temperature, internal energy and EOS without ionization, and the
+//! electron temperature, electron internal energy and electron EOS with ionization (the
+//! ions then only see the radiation through electron-ion coupling)
+template <class temperature>
+struct CoupledFields {
+  using bulk_temperature = cell_variables::cell_averaged::bulk::temperature;
+  using electron_temperature = cell_variables::cell_averaged::bulk::electron_temperature;
+  static_assert(std::is_same_v<temperature, bulk_temperature> ||
+                    std::is_same_v<temperature, electron_temperature>,
+                "Radiation couples to the bulk or the electron temperature");
+  static constexpr bool electrons = std::is_same_v<temperature, electron_temperature>;
+  using internal_energy =
+      std::conditional_t<electrons,
+                         cell_variables::cell_averaged::bulk::electron_internal_energy,
+                         cell_variables::cell_averaged::bulk::internal_energy>;
+  static constexpr const char *eos_name = electrons ? "d.d.electron_EOS" : "d.d.EOS";
+};
+
+//----------------------------------------------------------------------------------------
+//! \fn Real MMOpacity
+//! \brief Evaluate one material's contribution to a mixed-cell opacity using the
+//! Amagat/homogeneous interpolation.
+template <typename Opacity>
+KOKKOS_INLINE_FUNCTION static Real
+MMOpacity(const Opacity &opac, const Real rm, const Real rbarm, const Real vfracm,
+          const Real temp, const int gg, const Real mix_frac) {
+  const Real wamg = (1.0 - mix_frac) * vfracm;
+  const Real whom = mix_frac;
+
+  Real opac_amg = 0.0;
+  Real opac_hom = 0.0;
+  if constexpr (std::is_same_v<Opacity, RiotOpacity::MeanOpacA>) {
+    if (wamg > 0.0) opac_amg = opac.AbsorptionCoefficient(rm, temp, gg);
+    if (whom > 0.0) opac_hom = opac.AbsorptionCoefficient(rbarm, temp, gg);
+  } else {
+    if (wamg > 0.0) opac_amg = opac.ScatteringCoefficient(rm, temp, gg);
+    if (whom > 0.0) opac_hom = opac.ScatteringCoefficient(rbarm, temp, gg);
   }
-  return Null<Real>();
+  return wamg * opac_amg + whom * opac_hom;
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn  std::array<Real, 6> FaceTaus
+//! \brief Optical depths (cell width times the smaller total opacity) on the lower and
+//! upper faces of each active direction (zero without coupling, i.e., pure upwind)
+template <typename V1>
+KOKKOS_FORCEINLINE_FUNCTION static std::array<Real, 6>
+FaceTaus(V1 &pack, const parthenon::Coordinates_t &coords, const int ndim,
+         const bool &coupling, const int &gg, const int &b, const int &k, const int &j,
+         const int &i) {
+  namespace ccr = cell_variables::cell_averaged::rad;
+
+  std::array<Real, 6> tau = {0.0};
+  if (!(coupling)) return tau;
+  const Real sc = pack(b, ccr::aa(gg), k, j, i) + pack(b, ccr::ss(gg), k, j, i);
+  for (int dir = X1DIR; dir <= ndim; ++dir) {
+    const bool x1d = (dir == X1DIR);
+    const bool x2d = (dir == X2DIR);
+    const bool x3d = (dir == X3DIR);
+
+    // Total opacities
+    const Real dx = coords.CellWidth(dir, k, j, i);
+    const Real sl = pack(b, ccr::aa(gg), k - x3d, j - x2d, i - x1d) +
+                    pack(b, ccr::ss(gg), k - x3d, j - x2d, i - x1d);
+    const Real sr = pack(b, ccr::aa(gg), k + x3d, j + x2d, i + x1d) +
+                    pack(b, ccr::ss(gg), k + x3d, j + x2d, i + x1d);
+
+    tau[2 * (dir - 1)] = dx * std::min(sl, sc);
+    tau[2 * (dir - 1) + 1] = dx * std::min(sr, sc);
+  }
+
+  return tau;
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn  std::array<Real, 2> FaceWeights
+//! \brief Upwind weight b = 2|n| / (2|n| + tau) and its complement 1 - b of the source
+//! flux, whose face intensity is the upwind intensity relaxed toward the source function
+//! S = (sigma_a B + sigma_s J) / sigma_t over the half cell to the face,
+//! I_face = b I_up + (1 - b) S, i.e., the face flux
+//! F = b n (I_L + I_R) / 2 - b |n| (I_R - I_L) / 2 + (1 - b) n (S_L + S_R) / 2.
+//! In the diffusion limit b (1 + tau / 2|n|) = 1 cancels the upwind bias exactly, so the
+//! flux is asymptotic preserving, and it is pure upwind in optically thin faces.
+KOKKOS_FORCEINLINE_FUNCTION static std::array<Real, 2> FaceWeights(const Real &nn,
+                                                                   const Real &tau) {
+  // (tau = 0 gives b = 1 for any n; n = 0 carries no flux, so b = 1 there is harmless)
+  const Real an2 = 2.0 * std::abs(nn);
+  const Real den = an2 + tau;
+  if (den > 0.0) return {an2 / den, tau / den};
+  return {1.0, 0.0};
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn  Real AngularWeight
+//! \brief Upwind weight beta of the angular edge intensity beta I_up + (1 - beta) S on
+//! edge nb of angle aa (cf. FaceWeights).  The lat-lon angular flux edges chain
+//! consecutive angles (see LatLonGrid::chain_length), along which the edge coefficients
+//! gflux * arc_weights are running sums of w <n_r>, i.e., the unique conservative
+//! coefficients for which the angular flux divergence cancels the curvature term of the
+//! r face fluxes for uniform intensities.  The source flux splits the r face flux into
+//! b n I_up and (1 - b) n S parts, and the same construction for each part splits these
+//! running sums into those of w <n_r> b and w <n_r> (1 - b), with b the mean upwind
+//! weight of the two r faces, (b_l + b_r) / 2, i.e., beta is their ratio (blo and bhi on
+//! the edges to the chain neighbors aa - 1 and aa + 1, see ChainWeights).  The other
+//! edges (between chains or to aa itself) carry no angular flux (gflux = 0).
+KOKKOS_FORCEINLINE_FUNCTION static Real AngularWeight(const ParArrayND<int> &indn,
+                                                      const int &aa, const int &nb,
+                                                      const Real &blo, const Real &bhi) {
+  return (indn(aa, nb) < aa) ? blo : bhi;
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn  std::array<Real, 2> ChainTerm
+//! \brief Terms {w <n_r>, w <n_r> b} of angle kk in the running sums along its chain
+//! (see AngularWeight)
+KOKKOS_FORCEINLINE_FUNCTION static std::array<Real, 2>
+ChainTerm(const ParArrayND<Real> &cp, const std::array<int, 3> &NDIR,
+          const ParArrayND<Real> &wght, const std::array<Real, 6> &tau, const int &kk) {
+  const Real &nn = cp(kk, NDIR[X1DIR - 1]);
+  const Real fl = FaceWeights(nn, tau[0])[0];
+  const Real fr = FaceWeights(nn, tau[1])[0];
+  const Real tw = wght(kk) * nn;
+  return {tw, tw * 0.5 * (fl + fr)};
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn  std::array<Real, 2> ChainWeights
+//! \brief Upwind weights {blo, bhi} (see AngularWeight) of angle aa from a single walk
+//! over its chain from the nearer end (the chain sums vanish by symmetry), whose terms
+//! share the sign of <n_r>, so that beta is a mean of the r face weights
+KOKKOS_FORCEINLINE_FUNCTION static std::array<Real, 2>
+ChainWeights(const ParArrayND<Real> &cp, const std::array<int, 3> &NDIR,
+             const ParArrayND<Real> &wght, const int &nchain,
+             const std::array<Real, 6> &tau, const int &aa) {
+  // Running sums from the nearer chain end up to (excluding) aa
+  const int a0 = (aa / nchain) * nchain;
+  const int a1 = a0 + nchain - 1;
+  const bool left = (aa - a0 <= a1 - aa);
+  Real sw = 0.0, sb = 0.0;
+  for (int kk = (left ? a0 : aa + 1); kk <= (left ? aa - 1 : a1); ++kk) {
+    const auto [tw, tb] = ChainTerm(cp, NDIR, wght, tau, kk);
+    sw += tw;
+    sb += tb;
+  }
+
+  // Edges toward (bn) and away from (bf) the nearer chain end
+  const auto [tw, tb] = ChainTerm(cp, NDIR, wght, tau, aa);
+  const Real bn = (sw != 0.0) ? sb / sw : 1.0;
+  const Real bf = (sw + tw != 0.0) ? (sb + tb) / (sw + tw) : 1.0;
+  if (left) return {bn, bf};
+  return {bf, bn};
 }
 
 //----------------------------------------------------------------------------------------
@@ -430,6 +561,22 @@ static Real Li4(Real x) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn  Real PlanckEdge
+//! \brief Band-edge term of the group-integrated Planck emissivity.  With x = h nu / kT,
+//! F(x) = x^3 ln(1 - e^-x) - 3 x^2 Li2(e^-x) - 6 x Li3(e^-x) - 6 Li4(e^-x), so that
+//! eps_g = a_r T^4 (15 / pi^4) [F(x_{g+1}) - F(x_g)], with F(0) = -pi^4 / 15 and
+//! F(infty) = 0
+KOKKOS_FORCEINLINE_FUNCTION static Real PlanckEdge(const Real hikt, const Real nu) {
+  if (nu == 0.0) return -SQR(SQR(M_PI)) / 15.0;
+  if (nu == std::numeric_limits<Real>::infinity()) return 0.0;
+  const Real ln = hikt * nu;
+  const Real lnsq = SQR(ln);
+  const Real xx = std::exp(-ln);
+  return lnsq * ln * std::log1p(-xx) - 3.0 * lnsq * Li2(xx) - 6.0 * ln * Li3(xx) -
+         6.0 * Li4(xx);
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn  Real Emissivity
 //! \brief Computes the group-integrated Planck emissivity (gray when ngroups == 1)
 KOKKOS_FORCEINLINE_FUNCTION static Real Emissivity(const int gg, const Real temp,
@@ -443,33 +590,44 @@ KOKKOS_FORCEINLINE_FUNCTION static Real Emissivity(const int gg, const Real temp
   const Real hikt = uu.planck / (uu.boltzmann * temp);
   const Real fac = 15.0 / SQR(SQR(M_PI));
   const Real prefac = gray * fac;
-  if (fbnd(gg) == 0.0) { // 0-->vf bin
-    const Real lnp = hikt * fbnd(gg + 1);
-    const Real lnpsq = SQR(lnp);
-    const Real xp = std::exp(-lnp);
-    const Real ee = 1.0 / fac + lnpsq * lnp * std::log(1.0 - xp) - 3.0 * lnpsq * Li2(xp) -
-                    6.0 * lnp * Li3(xp) - 6.0 * Li4(xp);
-    return std::max(prefac * ee, 0.0);
-  } else if (fbnd(gg + 1) == std::numeric_limits<Real>::infinity()) { // vf-->infty bin
-    const Real lnm = hikt * fbnd(gg);
-    const Real lnmsq = SQR(lnm);
-    const Real xm = std::exp(-lnm);
-    const Real ee = -lnmsq * lnm * std::log(1.0 - xm) + 3.0 * lnmsq * Li2(xm) +
-                    6.0 * lnm * Li3(xm) + 6.0 * Li4(xm);
-    return std::max(prefac * ee, 0.0);
-  } else { // vfm-->vfp bin
-    const Real lnm = hikt * fbnd(gg);
-    const Real lnp = hikt * fbnd(gg + 1);
-    const Real lnmsq = SQR(lnm);
-    const Real lnpsq = SQR(lnp);
-    const Real xm = std::exp(-lnm);
-    const Real xp = std::exp(-lnp);
-    const Real ee = lnpsq * lnp * std::log(1.0 - xp) - lnmsq * lnm * std::log(1.0 - xm) -
-                    3.0 * (lnpsq * Li2(xp) - lnmsq * Li2(xm)) -
-                    6.0 * (lnp * Li3(xp) - lnm * Li3(xm)) - 6.0 * (Li4(xp) - Li4(xm));
+  const Real ee = PlanckEdge(hikt, fbnd(gg + 1)) - PlanckEdge(hikt, fbnd(gg));
+  return std::max(prefac * ee, 0.0);
+}
+
+//----------------------------------------------------------------------------------------
+//! \struct EmissivitySweep
+//! \brief Emissivity() of groups 0, 1, ..., ngroups - 1 in turn at a fixed temperature.
+//! Adjacent groups share a band edge, so carrying the upper edge term forward evaluates
+//! ngroups + 1 edges rather than 2 ngroups.  Next() must be called once per group, in
+//! ascending group order.
+struct EmissivitySweep {
+  KOKKOS_FORCEINLINE_FUNCTION
+  EmissivitySweep(const Real temp, const parthenon::ParArray1D<Real> fbnd_,
+                  const int ngroups, const UnitUtils uu)
+      : fbnd(fbnd_), gray(ngroups == 1) {
+    prefac = uu.arad * SQR(SQR(temp));
+    if (gray) return;
+    hikt = uu.planck / (uu.boltzmann * temp);
+    const Real fac = 15.0 / SQR(SQR(M_PI));
+    prefac *= fac;
+    flo = PlanckEdge(hikt, fbnd(0));
+  }
+
+  KOKKOS_FORCEINLINE_FUNCTION Real Next() {
+    if (gray) return prefac;
+    const Real fhi = PlanckEdge(hikt, fbnd(++gg));
+    const Real ee = fhi - flo;
+    flo = fhi;
     return std::max(prefac * ee, 0.0);
   }
-}
+
+  parthenon::ParArray1D<Real> fbnd;
+  bool gray;
+  int gg = 0;        // upper edge of the previous group
+  Real prefac = 0.0; // a_r T^4 (15 / pi^4), or a_r T^4 when gray
+  Real hikt = 0.0;   // h / kT
+  Real flo = 0.0;    // F at the lower edge of the next group
+};
 
 //----------------------------------------------------------------------------------------
 //! \fn  Real EmissivityDT
@@ -478,10 +636,8 @@ KOKKOS_FORCEINLINE_FUNCTION static Real Emissivity(const int gg, const Real temp
 //! and the gray ngroups==1 result is 4 a_r T^3).  Writing eps_g = a_r T^4 * F_g with F_g
 //! the normalized Planck fraction over the band (x = h nu / kT, dx/dT = -x/T), the
 //! derivative of the band integral reduces to the integrand at the band edges -- no
-//! polylogarithms.  The integral part reuses Emissivity(); the boundary part is
-//! elementary:
-//!   deps_g/dT = 4 eps_g / T - (a_r T^3)(15/pi^4)[ x_hi^4/(e^x_hi-1) - x_lo^4/(e^x_lo-1)
-//!   ].
+//! polylogarithms.  The integral part reuses Emissivity(); boundary is:
+//!   deps_dT = 4 eps_g / T - (a_r T^3)(15/pi^4)[ x_hi^4/(e^x_hi-1) - x_lo^4/(e^x_lo-1) ].
 KOKKOS_FORCEINLINE_FUNCTION static Real
 EmissivityDT(const int gg, const Real temp, const parthenon::ParArray1D<Real> fbnd,
              const int ngroups, const UnitUtils uu) {
@@ -510,7 +666,10 @@ EmissivityDT(const int gg, const Real temp, const parthenon::ParArray1D<Real> fb
 
 //----------------------------------------------------------------------------------------
 //! \fn  Real InternalEnergy
-//! \brief Computes bulk material energy from material densities and material sies
+//! \brief Computes bulk material energy from material densities and material sies.  This
+//! is the same sum the stored bulk (electron) energy is set from (and the electron
+//! temperature is inverted from), so the lambda carries the material's ionization state
+//! and masked materials are skipped.
 template <typename EOS, typename EOSMAP, typename V1>
 KOKKOS_FORCEINLINE_FUNCTION static Real
 InternalEnergy(const Real temp, const int nm1, const EOS eos, const EOSMAP map,
@@ -522,17 +681,36 @@ InternalEnergy(const Real temp, const int nm1, const EOS eos, const EOSMAP map,
   for (int m = 0; m <= nm1; ++m) {
     const Real &rhom = vu(b, cm::rho(m), k, j, i);
     const Real &rhob = vu(b, ccmat::rho(m), k, j, i);
-    auto &eosm = eos(map(vu(b, ccmat::rho(m)).sparse_id));
-    ubulk += rhob * eosm.InternalEnergyFromDensityTemperature(rhom, temp);
+    if (rhob > 0.0) {
+      RiotEOS::LambdaIndexerSingleCoord lambda(vu, b, m, k, j, i);
+      const int mat_id = vu(b, ccmat::rho(m)).sparse_id;
+      const int phase_id = vu(b, ccmat::rho(m)).v;
+      auto &eosm = eos(map(mat_id) + phase_id);
+      ubulk += rhob * eosm.InternalEnergyFromDensityTemperature(rhom, temp, lambda);
+    }
   }
   return ubulk;
 }
 
 //----------------------------------------------------------------------------------------
-//! \fn  Real PolyRoot
-//! \brief Constructs polynomial for temperature root find
+//! \struct RootResidual
+//! \brief Residual of the advanced temperature root find
+struct RootResidual {
+  Real res = 0.0;   // absorption - emission + ubulk - u(T)
+  Real emiss = 0.0; // emission term, a lower bound on T |d(res)/dT| (see PolyRoot)
+  Real scale = 0.0; // sum of term magnitudes, setting the roundoff floor of res
+};
+
+//----------------------------------------------------------------------------------------
+//! \fn  RootResidual PolyRoot
+//! \brief Constructs polynomial for temperature root find.  The residual is left
+//! unnormalized: any energy scale built from ubulk and u(T) depends on the arbitrary zero
+//! of the EOS energy (which may also be negative, e.g. in tension).
+//! NOTE: Each band emissivity satisfies T d(eps_g)/dT >= eps_g (the Planck function obeys
+//! T dB_nu/dT = B_nu x e^x / (e^x - 1) >= B_nu), so for cv >= 0 the emission term bounds
+//! T |d(res)/dT| from below.
 template <typename V1, typename EOS, typename EOSMAP, typename V2>
-KOKKOS_FORCEINLINE_FUNCTION static Real
+KOKKOS_FORCEINLINE_FUNCTION static RootResidual
 PolyRoot(const Real tp1, const Real ubulk, const UnitUtils uu, const Real cdt,
          // Radiation
          const int ngroups, const parthenon::ParArray1D<Real> fbnd, const V1 vr,
@@ -542,134 +720,135 @@ PolyRoot(const Real tp1, const Real ubulk, const UnitUtils uu, const Real cdt,
          const int b, const int k, const int j, const int i) {
   namespace ccrad = cell_variables::cell_averaged::rad;
 
-  Real term = 0.0;
+  Real absr = 0.0;
+  Real emis = 0.0;
+  EmissivitySweep emissivity(tp1, fbnd, ngroups, uu);
   for (int gg = 0; gg < ngroups; ++gg) {
     const Real cdtsiga = cdt * vr(b, ccrad::aa(gg), k, j, i);
     const Real &aa1 = vr(b, ccrad::s1(gg), k, j, i);
     const Real &aa2 = vr(b, ccrad::s2(gg), k, j, i);
     const Real &aa3 = vr(b, ccrad::s3(gg), k, j, i);
-    const Real &ee = Emissivity(gg, tp1, fbnd, ngroups, uu);
-    term += ee * cdtsiga * (aa1 * aa3 - 1.0) + cdtsiga * aa2 * aa3;
+    const Real ee = emissivity.Next();
+    absr += cdtsiga * aa2 * aa3;
+    emis += ee * cdtsiga * (1.0 - aa1 * aa3);
   }
-  const Real &aa = term;
-  const Real &bb = ubulk;
-  const Real &cc = InternalEnergy(tp1, nm1, eos, map, vu, b, k, j, i);
-  const Real iwght = 1.0 / std::max(1.0e-12, std::abs(aa) + std::abs(bb) + std::abs(cc));
-  return iwght * (aa + bb - cc);
+  const Real cc = InternalEnergy(tp1, nm1, eos, map, vu, b, k, j, i);
+
+  RootResidual rr;
+  rr.res = absr - emis + ubulk - cc;
+  rr.emiss = std::max(emis, 0.0);
+  rr.scale = std::abs(absr) + std::abs(emis) + std::abs(ubulk) + std::abs(cc);
+  return rr;
 }
 
 //----------------------------------------------------------------------------------------
 //! \fn  Real AdvancedTemperature
-//! \brief Computes advanced temperature for radiation source term
-template <bool jacobi = true, typename V1, typename EOS, typename EOSMAP, typename V2>
-KOKKOS_FORCEINLINE_FUNCTION static bool
-AdvancedTemperature(Real &temp, const Real &tbase, const bool &verbose, const Real &tflr,
-                    // Utils and timestep
-                    const RootUtils ru, const UnitUtils uu, const Real cdt,
-                    // Radiation
-                    const int ngroups, const parthenon::ParArray1D<Real> fbnd,
-                    const V1 vr,
-                    // Fluid
-                    const int nm1, const EOS eos, const EOSMAP map, const V2 vu,
-                    // Indexing
-                    const int b, const int k, const int j, const int i) {
-  namespace ccbulk = cell_variables::cell_averaged::bulk;
+//! \brief Computes advanced temperature for radiation source term, the root of the
+//! energy exchange with the stored internal energy field (see CoupledFields)
+template <class internal_energy, typename V1, typename EOS, typename EOSMAP, typename V2>
+KOKKOS_FORCEINLINE_FUNCTION static bool AdvancedTemperature(
+    Real &temp, [[maybe_unused]] const Real &tbase, const bool &verbose, const Real &tflr,
+    // Utils and timestep
+    const RootUtils ru, const UnitUtils uu, const Real cdt,
+    // Radiation
+    const int ngroups, const parthenon::ParArray1D<Real> fbnd, const V1 vr,
+    // Fluid
+    const int nm1, const EOS eos, const EOSMAP map, const V2 vu,
+    // Indexing
+    const int b, const int k, const int j, const int i) {
+  // Stored internal energy, which the feedback updates
+  const Real ubase = vu(b, internal_energy(), k, j, i);
 
-  // Internal energy at T^m
-  Real ubase = Null<Real>();
+  // Residual at temperature tt
+  auto residual = [&](const Real tt) -> RootResidual {
+    return PolyRoot(tt, ubase, uu, cdt, ngroups, fbnd, vr, nm1, eos, map, vu, b, k, j, i);
+  };
 
-  [[maybe_unused]] auto &vu_ = vu;
-  if constexpr (jacobi) {
-    ubase = vu_(b, ccbulk::internal_energy(), k, j, i);
-  } else {
-    ubase = InternalEnergy(tbase, nm1, eos, map, vu, b, k, j, i);
-  }
+  // Convergence test
+  auto converged = [&](const Real tt, const RootResidual &rr, const Real slope) -> bool {
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    const Real dresdt = std::max(rr.emiss / tt, slope);
+    return std::abs(rr.res) <= std::max(ru.tol * tt * dresdt, 64.0 * eps * rr.scale);
+  };
+
+  // Slope between two evaluations
+  auto secant = [](const Real t1, const Real y1, const Real t2, const Real y2) -> Real {
+    const Real dt = std::abs(t2 - t1);
+    return (dt <= 0.25 * std::min(t1, t2)) ? std::abs(y2 - y1) / dt : 0.0;
+  };
 
   // See if guess itself is within tolerance
-  const Real yg =
-      PolyRoot(temp, ubase, uu, cdt, ngroups, fbnd, vr, nm1, eos, map, vu, b, k, j, i);
-  if (std::abs(yg) <= ru.tol) return true;
+  const RootResidual rg = residual(temp);
+  if (converged(temp, rg, 0.0)) return true;
+
+  // Accept a converged root if it is physical
+  auto accept = [&](const Real troot) -> bool {
+    if (troot > tflr) {
+      temp = troot;
+      return true;
+    }
+    if (verbose) PARTHENON_WARN("Radiation temperature root unphysical!");
+    return false;
+  };
 
   // Attempt to bound the root
-  constexpr int NBND = 6;
-  constexpr Real tmag[NBND] = {1.1, 2.0, 1e1, 1e2, 1e4, 1e8};
-  int mag = 0;
-  Real ta = Null<Real>(), tb = Null<Real>();
-  Real ya = std::numeric_limits<Real>::max(), yb = std::numeric_limits<Real>::max();
-  while (ya * yb > 0.0) {
-    if (mag == NBND) {
-      if (verbose) PARTHENON_WARN("Cannot bound temperature root!");
-      return false;
+  constexpr std::array<Real, 10> tmag = {1.1, 2.0, 1e1, 1e2, 1e3,
+                                         1e4, 1e5, 1e6, 1e7, 1e8};
+  Real ta = temp, tb = temp;
+  Real ya = rg.res, yb = rg.res;
+  bool bounded = false;
+  for (int side = 0; side < 2 && !bounded; ++side) {
+    const bool up = ((rg.res > 0.0) == (side == 0));
+    ta = temp;
+    ya = rg.res;
+    for (std::size_t mag = 0; mag < tmag.size(); ++mag) {
+      tb = (up) ? temp * tmag[mag] : temp / tmag[mag];
+      const RootResidual rb = residual(tb);
+      yb = rb.res;
+      if (mag == 0 && converged(temp, rg, secant(temp, rg.res, tb, yb))) return true;
+      if (converged(tb, rb, secant(ta, ya, tb, yb))) return accept(tb);
+      if ((ya > 0.0) != (yb > 0.0)) {
+        bounded = true;
+        break;
+      }
+      ta = tb;
+      ya = yb;
     }
-    ta = temp / tmag[mag];
-    tb = temp * tmag[mag];
-    ya = PolyRoot(ta, ubase, uu, cdt, ngroups, fbnd, vr, nm1, eos, map, vu, b, k, j, i);
-    yb = PolyRoot(tb, ubase, uu, cdt, ngroups, fbnd, vr, nm1, eos, map, vu, b, k, j, i);
-    mag++;
+  }
+  if (!bounded) {
+    if (verbose) PARTHENON_WARN("Cannot bound temperature root!");
+    return false;
   }
 
   // Regula falsi
-  int iter_count = 0;
-  int b1 = 0;
-  int b2 = 0;
   const Real sign = (ya < 0.0 ? 1.0 : -1.0);
   ya *= sign;
   yb *= sign;
-  // NOTE: ta, tb > 0 (temperatures), so the relative-tolerance test
-  // |tb - ta| / (0.5 (ta + tb)) > tol is rearranged into a multiply.
-  while ((std::abs(tb - ta) > ru.tol * 0.5 * (ta + tb)) &&   // \Delta T is below tol
-         (std::abs(ya) > ru.tol || std::abs(yb) > ru.tol) && // ya and yb below tol
-         (iter_count < ru.titer)) {
-    // Evaluate tc
+  Real tp = tb, yp = yb;
+  int last = 0;
+  for (int iter = 0; iter < ru.titer; ++iter) {
     Real tc = (ta * yb - tb * ya) / (yb - ya);
-
-    // Guard against roundoff
-    if (tc == ta) {
-      tb = ta;
-      iter_count++;
-      continue;
-    } else if (tc == tb) {
-      ta = tb;
-      iter_count++;
-      continue;
-    }
-
-    // Compute internal energy at temp tc
-    Real yc = sign;
-    yc *= PolyRoot(tc, ubase, uu, cdt, ngroups, fbnd, vr, nm1, eos, map, vu, b, k, j, i);
+    if (!(tc > std::min(ta, tb) && tc < std::max(ta, tb))) tc = 0.5 * (ta + tb);
+    const RootResidual rc = residual(tc);
+    const Real yc = sign * rc.res;
+    if (converged(tc, rc, secant(tp, yp, tc, yc))) return accept(tc);
+    tp = tc;
+    yp = yc;
     if (yc > 0.0) {
       tb = tc;
       yb = yc;
-      b1++;
-      ya *= (b1 > 1 ? 0.5 : 1.0);
-      b2 = 0;
-    } else if (yc < 0.0) {
+      if (last == 1) ya *= 0.5;
+      last = 1;
+    } else {
       ta = tc;
       ya = yc;
-      b2++;
-      yb *= (b2 > 1 ? 0.5 : 1.0);
-      b1 = 0;
-    } else {
-      ta = tc;
-      tb = tc;
+      if (last == -1) yb *= 0.5;
+      last = -1;
     }
-    iter_count++;
+    if (std::abs(tb - ta) <= ru.tol * 0.5 * (ta + tb)) return accept(0.5 * (ta + tb));
   }
-
-  // Return root or fail
-  if (iter_count >= ru.titer) {
-    if (verbose) PARTHENON_WARN("Radiation temperature root find cannot converge!");
-    return false;
-  } else {
-    ta = 0.5 * (ta + tb);
-    if (ta > tflr) {
-      temp = ta;
-      return true;
-    } else {
-      if (verbose) PARTHENON_WARN("Radiation temperature root unphysical!");
-      return false;
-    }
-  }
+  if (verbose) PARTHENON_WARN("Radiation temperature root find cannot converge!");
+  return false;
 }
 
 //----------------------------------------------------------------------------------------
@@ -695,10 +874,10 @@ GetBoundaryPackDescriptorMap(std::shared_ptr<MeshBlockData<Real>> &rc) {
 //----------------------------------------------------------------------------------------
 //! \fn  void SetMomentsMesh
 //! \brief
-inline void SetMomentsMesh(MeshData<Real> *md) {
+inline void SetMomentsMesh(Mesh *pm, ParameterInput *pin, SimTime &tm) {
   namespace ccrad = cell_variables::cell_averaged::rad;
 
-  auto pm = md->GetParentPointer();
+  auto md = pm->mesh_data.Get().get();
   auto &resolved_pkgs = pm->resolved_packages;
   static auto desc =
       MakePackDescriptor<ccrad::intensity, ccrad::moments>(resolved_pkgs.get());
@@ -712,7 +891,7 @@ inline void SetMomentsMesh(MeshData<Real> *md) {
   const int nangles = rad_pkg->Param<int>("nangles");
 
   // Compute moments (currently only the radiation energy density)
-  auto idx_space = RiotFlatLoop::GetIndexSpace(IndexDomain::entire, v.GetNBlocks(), md);
+  auto idx_space = RiotFlatLoop::GetIndexSpace(IndexDomain::interior, v.GetNBlocks(), md);
   RiotFlatLoop::four_d(
       "SetMoments", idx_space,
       KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {

@@ -15,13 +15,16 @@
 // This file was made in part with generative AI.
 
 #include <algorithm>
+#include <memory>
 #include <ranges>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "kokkos_abstraction.hpp"
 #include <globals.hpp>
 #include <parthenon/package.hpp>
+#include <tasks/tasks.hpp>
 
 // TODO(JMM): This is a circular dependency waiting to happen
 #include "variables.hpp"
@@ -52,7 +55,10 @@ void DeepCopyVectorToDevice(Dst_t &dst, std::vector<T, Extra...> &src) {
 }
 template <typename T, typename... Extra>
 auto VectorToDevice(std::vector<T, Extra...> &v, const std::string &name) {
-  auto device_data = parthenon::ParArray1D<T>(name, v.size());
+  // every entry is overwritten below, and T need not be default constructible
+  using view_t = typename parthenon::ParArray1D<T>::base_t;
+  auto device_data = parthenon::ParArray1D<T>(
+      view_t(Kokkos::view_alloc(Kokkos::WithoutInitializing, name), v.size()));
   DeepCopyVectorToDevice(device_data, v);
   return device_data;
 }
@@ -164,7 +170,51 @@ VarNamePairList GetAssociatedVars(parthenon::MeshData<parthenon::Real> *md,
 VarNamePairList GetAssociatedVars(parthenon::MeshBlockData<parthenon::Real> *bd,
                                   const parthenon::Metadata::FlagCollection &flags);
 
+// As GetAssociatedVars, but only the pairs whose conserved var (rho*q) is associated with
+// a separate primitive q; self-associated vars are dropped.
+VarNamePairList
+GetPrimitiveAssociatedVars(parthenon::MeshData<parthenon::Real> *md,
+                           const parthenon::Metadata::FlagCollection &flags);
+
 std::vector<std::string> GetUnsplitVarNames(Mesh *pmesh);
+
+//----------------------------------------------------------------------------------------
+//! \fn  std::shared_ptr<MeshData<Real>> &RiotUtils::GetOrAddPartition
+//! \brief GetOrAdd(name, i) that passes the field list name was created with, as
+//! required by parthenon when pack_size != -1
+inline std::shared_ptr<MeshData<Real>> &
+GetOrAddPartition(Mesh *pmesh, const std::string &name, const int i) {
+  return pmesh->mesh_data.Add(name, pmesh->GetDefaultBlockPartitions()[i],
+                              pmesh->mesh_data.GetCreationFields(name));
+}
+
+// As above, for a package's MeshData subset
+template <typename Pkg_t>
+std::shared_ptr<MeshData<Real>> &GetOrAddSubsetPartition(Mesh *pmesh, const Pkg_t &pkg,
+                                                         const std::string &subset,
+                                                         const int i) {
+  return GetOrAddPartition(pmesh, pkg->GetMeshDataSubsetFullname(subset), i);
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn  void RiotUtils::AddMultigridSolverContainers
+//! \brief Add the solver container label, holding fields, on partition i of each
+//! multigrid level, built from the "base" container of that partition
+void AddMultigridSolverContainers(Mesh *pmesh, const int i, const std::string &label,
+                                  const std::vector<std::string> &fields);
+
+//----------------------------------------------------------------------------------------
+//! \fn  parthenon::TaskID RiotUtils::AddOperatorSplitFinalizeTasks
+//! \brief Add the tasks that end an operator split step on md_derived:
+//! PreCommFillDerived, a boundary exchange of md_comm, then FillDerived
+parthenon::TaskID
+AddOperatorSplitFinalizeTasks(parthenon::TaskList &tl, parthenon::TaskID dependency,
+                              std::shared_ptr<MeshData<Real>> &md_derived,
+                              std::shared_ptr<MeshData<Real>> &md_comm);
+// As above, exchanging the u0 fields of md_base
+parthenon::TaskID AddOperatorSplitFinalizeTasks(parthenon::TaskList &tl,
+                                                parthenon::TaskID dependency,
+                                                std::shared_ptr<MeshData<Real>> &md_base);
 
 //----------------------------------------------------------------------------------------
 //! \fn  parthenon::MeshDataDescriptor RiotUtils::MakePackageDudtRequirements

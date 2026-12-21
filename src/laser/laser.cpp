@@ -10,6 +10,7 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+// This file was made in part with generative AI.
 
 #include "laser.hpp"
 #include "riot_utils/riot_utils.hpp"
@@ -399,13 +400,14 @@ TaskCollection LaserUpdateTasks(Mesh *pm, const Real t0, const Real dt) {
   auto num_active = laser->MutableParam<AllReduce<int>>("num_active");
   num_active->val = 0;
 
-  const int num_partitions = pm->DefaultNumPartitions();
+  // this must be 1 for now until pack_size != -1 is supported for swarms in parthenon
+  constexpr int num_partitions = 1;
   auto &reg = tc.AddRegion(num_partitions);
   for (int i = 0; i < num_partitions; i++) {
     auto &tl = reg[i];
-    auto md_sp = pm->mesh_data.GetOrAdd("base", i);
+    auto md_sp = pm->mesh_data.Get();
     auto md = md_sp.get();
-    auto md_dudt = laser->GetOrAddMeshDataSubset(pm, "dudt", i).get();
+    auto md_dudt = pm->mesh_data.Get(laser->GetMeshDataSubsetFullname("dudt")).get();
 
     auto ne_gradne = tl.AddTask(none, SetElectrons, md);
     auto init_particles =
@@ -423,7 +425,6 @@ TaskCollection LaserUpdateTasks(Mesh *pm, const Real t0, const Real dt) {
 }
 
 TaskCollection LaserDepositionTasks(Mesh *pm, const Real dt) {
-  using namespace ::parthenon::Update;
   TaskID none;
   const int num_partitions = pm->DefaultNumPartitions();
   TaskCollection tc;
@@ -433,12 +434,8 @@ TaskCollection LaserDepositionTasks(Mesh *pm, const Real dt) {
     auto &md_sp = pm->mesh_data.GetOrAdd("base", i);
     auto md = md_sp.get();
     auto update_mat_energies = tl.AddTask(none, UpdateMatEnergy, md, dt);
-    auto int_derived =
-        tl.AddTask(update_mat_energies, PreCommFillDerived<MeshData<Real>>, md);
     // probably don't need to send/recv _everything_
-    auto comms =
-        parthenon::AddBoundaryExchangeTasks(int_derived, tl, md_sp, pm->multilevel);
-    auto derive = tl.AddTask(comms, FillDerived<MeshData<Real>>, md);
+    RiotUtils::AddOperatorSplitFinalizeTasks(tl, update_mat_energies, md_sp, md_sp);
   }
   return tc;
 }

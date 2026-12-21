@@ -162,9 +162,9 @@ def generate_input():
         Gamma=2.0,  # adiabatic index
         Cv=8.61733e42,  # specific heat at constant volume
         opac_a="table",  # tabular absorption opacity
-        opac_a_filename=opac_table,  # singularity-opac multigroup table
+        opac_filename=opac_table,  # singularity-opac multigroup table
         opac_s="table",  # tabular scattering opacity (all zeros)
-        opac_s_filename=opac_table,  # same file; distinct HDF5 group names
+        opac_material="mat0",  # shared HDF5 material group
         max_bnd_level=-1,  # maximum boundary AMR level
         max_mat_level=0,  # maximum material AMR level
     )
@@ -188,7 +188,6 @@ def generate_input():
         do_explicit=True,  # enable explicit transport
         do_jacobi=False,  # enable implicit Jacobi solver
         nlevel=4,  # level of geodesic mesh
-        beta=5.0,  # parameter controlling tauc in Rusanov rad-flux
         coupling=True,  # flag to enable radiation source term
         affect_fluid=False,  # feedback on the fluid
         troot_tol=1.0e-6,  # temperature root find tolerance
@@ -197,7 +196,7 @@ def generate_input():
 
     riot.input(
         "radiation_transport/jacobi",
-        err_thr=1.0e-6,  # implicit residual threshold
+        err_thr_global=1.0e-6,  # implicit residual threshold
         dt_ratio_hyperbolic=2.0,  # Multiple of light-crossing time
     )
 

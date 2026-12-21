@@ -39,6 +39,10 @@ if existing:
     searchpaths.append(existing)
 env["PYTHONPATH"] = os.pathsep.join(searchpaths)
 
+# Cute use of or. If the environment variable is empty or an empty
+# string, lazy evaluation gives us the second argument.
+mpicommand = os.environ.get("RIOT_MPI_COMMAND") or "mpiexec"
+
 
 # Function for compiling Riot
 def make(cmake_args, make_nproc):
@@ -54,9 +58,13 @@ def make(cmake_args, make_nproc):
         try:
             t0 = timer()
             logger.debug("Executing: " + " ".join(cmake_command))
-            subprocess.check_call(cmake_command, stdout=out_log)
+            subprocess.check_call(
+                cmake_command, stdout=out_log, stderr=subprocess.STDOUT
+            )
             logger.debug("Executing: " + " ".join(make_command))
-            subprocess.check_call(make_command, stdout=out_log)
+            subprocess.check_call(
+                make_command, stdout=out_log, stderr=subprocess.STDOUT
+            )
             logger.debug("Build took {0:.3g} seconds.".format(timer() - t0))
         except subprocess.CalledProcessError as err:
             logger.error("Something bad happened", exc_info=True)
@@ -76,10 +84,12 @@ def make(cmake_args, make_nproc):
 
 
 # Function for generating inputs from python scripts
-def generate(input_script):
+def generate(input_script, arguments=[]):
     logger = logging.getLogger("riot.generate")
     try:
-        subprocess.check_call([sys.executable, "../inputs/" + input_script], env=env)
+        subprocess.check_call(
+            [sys.executable, "../inputs/" + input_script] + arguments, env=env
+        )
     except subprocess.CalledProcessError as err:
         logger.error("Something bad happened while generating inputs", exc_info=True)
         raise RiotError(
@@ -121,7 +131,14 @@ def mpirun(nproc, input_filename, arguments):
     os.chdir(exe_dir)
     try:
         input_filename_full = "../../" + riot_rel_path + "inputs/" + input_filename
-        run_command = ["mpiexec", "-n", str(nproc), "./riot", "-i", input_filename_full]
+        run_command = [
+            mpicommand,
+            "-n",
+            str(nproc),
+            "./riot",
+            "-i",
+            input_filename_full,
+        ]
         try:
             cmd = run_command + arguments
             logging.getLogger("riot.run").debug("Executing: " + " ".join(cmd))

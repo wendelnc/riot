@@ -13,7 +13,6 @@
 // This file was made in part with generative AI.
 #ifndef VARIABLES_HPP_
 #define VARIABLES_HPP_
-// This file was made in part with generative AI.
 
 #include <map>
 #include <set>
@@ -23,6 +22,11 @@
 #include <pack/sparse_pack/sparse_pack.hpp>
 #include <parthenon/package.hpp>
 #include <utils/type_list.hpp>
+
+// riot relies on IEEE Inf/NaN semantics (see -fno-finite-math-only in CMakeLists.txt)
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+#error "riot requires IEEE Inf/NaN semantics; build with -fno-finite-math-only"
+#endif
 
 using namespace parthenon::package::prelude;
 
@@ -77,6 +81,30 @@ constexpr char block_active_flag[] = CELL_DELTA_NAME;
     static constexpr bool is_sparse() { return sparse; }                                 \
   }
 
+#define VARIABLE_FACE_VECTOR(ns, varname, sparse, ncomp)                                 \
+  struct varname : public parthenon::variable_names::base_w_tt_t<                        \
+                       false, parthenon::TopologicalType::Face, ncomp> {                 \
+    template <class... Ts>                                                               \
+    KOKKOS_INLINE_FUNCTION varname(Ts &&...args)                                         \
+        : parthenon::variable_names::base_w_tt_t<                                        \
+              false, parthenon::TopologicalType::Face, ncomp>(                           \
+              std::forward<Ts>(args)...) {}                                              \
+    static std::string name() { return #ns "." #varname; }                               \
+    static constexpr bool is_sparse() { return sparse; }                                 \
+  }
+
+#define VARIABLE_EDGE(ns, varname, sparse)                                               \
+  struct varname : public parthenon::variable_names::base_w_tt_t<                        \
+                       false, parthenon::TopologicalType::Edge> {                        \
+    template <class... Ts>                                                               \
+    KOKKOS_INLINE_FUNCTION varname(Ts &&...args)                                         \
+        : parthenon::variable_names::base_w_tt_t<false,                                  \
+                                                 parthenon::TopologicalType::Edge>(      \
+              std::forward<Ts>(args)...) {}                                              \
+    static std::string name() { return #ns "." #varname; }                               \
+    static constexpr bool is_sparse() { return sparse; }                                 \
+  }
+
 #define PARTICLE_VARIABLE(type, ns, varname)                                             \
   struct varname : public parthenon::swarm_variable_names::base_t<type> {                \
     template <class... Ts>                                                               \
@@ -126,6 +154,12 @@ VARIABLE_SCALAR(c.c, cell_delta, false);
 VARIABLE_SCALAR(c.c.bulk, laser_deposition, false);
 VARIABLE_SCALAR(c.c.bulk, laser_energy_density, false);
 VARIABLE_SCALAR(c.c.bulk, laser_tau_max, false);
+// Ideal MHD: cell-centered magnetic field (average of the face field
+// face_variables::face_averaged::bulk::bfield) and its divergence.
+VARIABLE_VECTOR(c.c.bulk, bfield, false, 3);
+VARIABLE_SCALAR(c.c.bulk, divb, false);
+// Resistivity: magnetic diffusivity D_eta from the resistivity model
+VARIABLE_SCALAR(c.c.bulk, Deta, false);
 } // namespace bulk
 
 namespace mat {
@@ -137,6 +171,7 @@ VARIABLE_SCALAR(c.c.mat, iso, true);
 VARIABLE_SCALAR(c.c.mat, rho_sh, true);
 VARIABLE_SCALAR(c.c.mat, tn_reaction_density, true);
 VARIABLE_VECTOR(c.c.mat, deviatoric_stress, true, 5);
+VARIABLE_VECTOR(c.c.mat, thinc_states, true, 6);
 VARIABLE_SCALAR(c.c.mat, equivalent_plastic_strain, true);
 VARIABLE_SCALAR(c.c.mat, ionization_zbar, true);
 VARIABLE_SCALAR(c.c.mat, electron_internal_energy, true);
@@ -154,12 +189,12 @@ namespace rad {
 VARIABLE_VECTOR(c.c.rad, intensity, false, 1); // ngroups * nangles
 VARIABLE_VECTOR(c.c.rad, aa, false, 1);        // ngroups
 VARIABLE_VECTOR(c.c.rad, ss, false, 1);        // ngroups
+VARIABLE_VECTOR(c.c.rad, source, false, 1);    // ngroups
 VARIABLE_VECTOR(c.c.rad, moments, false, 1);   // ngroups
 VARIABLE_VECTOR(c.c.rad, s1, false, 1);        // ngroups
 VARIABLE_VECTOR(c.c.rad, s2, false, 1);        // ngroups
 VARIABLE_VECTOR(c.c.rad, s3, false, 1);        // ngroups
 VARIABLE_VECTOR(c.c.rad, divfa, false, 1);     // ngroups
-VARIABLE_VECTOR(c.c.rad, tauw, false, 1);      // ngroups
 VARIABLE_SCALAR(c.c.rad, temperature, false);
 } // namespace rad
 
@@ -169,8 +204,10 @@ namespace material_averaged {
 VARIABLE_SCALAR(c.m, rho, true);
 VARIABLE_SCALAR(c.m, phase_fraction, true);
 VARIABLE_SCALAR(c.m, sie, true);
-VARIABLE_SCALAR(c.m., specific_heat, true); // TODO(JMM): Electrons?
+VARIABLE_SCALAR(c.m, internal_energy, true);
+VARIABLE_SCALAR(c.m, specific_heat, true); // TODO(JMM): Electrons?
 VARIABLE_SCALAR(c.m, electron_sie, true);
+VARIABLE_SCALAR(c.m, electron_internal_energy, true);
 VARIABLE_SCALAR(c.m, temperature, true);
 VARIABLE_SCALAR(c.m, pressure, true);
 VARIABLE_SCALAR(c.m, bulk_modulus, true);
@@ -191,13 +228,41 @@ VARIABLE_SCALAR(c.m, lr_cache, true);
 } // namespace material_averaged
 } // namespace cell_variables
 
-// Face-centered, material-averaged quantities. Presently only the diffusive
-// mass flux register used by the BHR mix model lives here.
+// Face-centered quantities: bulk MHD fields, and the material diffusive mass flux
+// register used by the BHR mix model.
 namespace face_variables {
+namespace face_averaged {
+namespace bulk {
+// Ideal MHD (constrained transport). bfield is the evolved, face-centered magnetic
+// field (node memory layout, so it must only be accessed with explicit
+// (b, TE, var, k, j, i) indexing). The remaining fields are scratch written by the
+// Riemann solve with cell memory layout, so the flat pack views can be used on them:
+// bnormal is a cell-aligned copy of bfield, vrho the upwind mass flux proxy, and emf
+// the two transverse face EMFs.
+VARIABLE_FACE(f.f.bulk, bfield, false);
+VARIABLE_FACE(f.f.bulk, bnormal, false);
+VARIABLE_FACE(f.f.bulk, vrho, false);
+VARIABLE_FACE_VECTOR(f.f.bulk, emf, false, 2);
+// Resistivity: magnetic diffusivity D_eta on the faces (the mean of the two cells, for
+// the grad div term), and the face field solved for in the implicit resistive step
+VARIABLE_FACE(f.f.bulk, Deta, false);
+VARIABLE_FACE(f.f.bulk, resistive_bfield, false);
+} // namespace bulk
+} // namespace face_averaged
 namespace mat {
 VARIABLE_FACE(f.m, diffusive_fluxes, true);
 } // namespace mat
 } // namespace face_variables
+// Edge-centered quantities
+namespace edge_variables {
+namespace edge_averaged {
+namespace bulk {
+// Resistivity: magnetic diffusivity D_eta on the edges (the harmonic mean of the cells
+// sharing the edge, for the curl curl term)
+VARIABLE_EDGE(e.e.bulk, Deta, false);
+} // namespace bulk
+} // namespace edge_averaged
+} // namespace edge_variables
 namespace node_variables {
 VARIABLE_SCALAR(n, electron_number_density, false);
 } // namespace node_variables
@@ -213,6 +278,22 @@ PARTICLE_VARIABLE(Real, p.l, vy);
 PARTICLE_VARIABLE(Real, p.l, vz);
 PARTICLE_VARIABLE(Real, p.l, wavelength);
 } // namespace laser
+
+namespace ray_tracer {
+PARTICLE_VARIABLE(Real, p.rt, vx);
+PARTICLE_VARIABLE(Real, p.rt, vy);
+PARTICLE_VARIABLE(Real, p.rt, vz);
+} // namespace ray_tracer
+
+namespace riot_viz {
+VARIABLE_SCALAR(p.vr, particles, false);
+PARTICLE_VARIABLE(int, p.vr, camera_id);
+PARTICLE_VARIABLE(int, p.vr, pixel_id);
+PARTICLE_VARIABLE(Real, p.vr, r);
+PARTICLE_VARIABLE(Real, p.vr, g);
+PARTICLE_VARIABLE(Real, p.vr, b);
+PARTICLE_VARIABLE(Real, p.vr, a);
+} // namespace riot_viz
 } // namespace particles
 
 // PTE diagnostics
@@ -295,6 +376,7 @@ DNAME(u1);
 
 namespace metadata {
 constexpr char OperatorSplit[] = "OperatorSplit";
+constexpr char KinematicAdvected[] = "KinematicAdvected";
 
 // Some variables need to be tagged with the package they are relevant
 // for for the purpose of anonymous advection.

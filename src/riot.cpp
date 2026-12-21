@@ -27,11 +27,13 @@
 #include "radiation_diffusion/multigroup_diffusion.hpp"
 #include "radiation_transport/algorithms/explicit.hpp"
 #include "radiation_transport/algorithms/jacobi.hpp"
+#include "resistivity/resistivity.hpp"
 #include "riot_driver.hpp"
 #include "riot_pgen/pgen.hpp"
 #include "riot_pgen/regions.hpp"
 #include "scalars/scalars.hpp"
 #include "strength/strength.hpp"
+#include "thinc/thinc.hpp"
 #include "tnburn/tnburn.hpp"
 #include "tracers/tracers.hpp"
 #include "variables.hpp"
@@ -63,6 +65,8 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   // Custom Metadata flags
   parthenon::MetadataFlag MetadataOperatorSplit =
       parthenon::Metadata::GetOrAddFlag(riot::metadata::OperatorSplit);
+  parthenon::MetadataFlag MetadataKinematicAdvected =
+      parthenon::Metadata::GetOrAddFlag(riot::metadata::KinematicAdvected);
 
   // riot StateDescriptor
   packages.Add(std::make_shared<StateDescriptor>("riot"));
@@ -71,6 +75,8 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   // determine input file specified physics
   const bool do_hydro =
       pin->GetOrAddBoolean("physics", "hydro", true, "Enable hydrodynamics");
+  const bool do_thinc = pin->GetOrAddBoolean("physics", "thinc", false,
+                                             "Enable equilibrium THINC/BVD interfaces");
   const bool do_strength =
       pin->GetOrAddBoolean("physics", "strength", false, "Enable material strength");
   const bool do_mix =
@@ -81,6 +87,9 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
       pin->GetOrAddBoolean("physics", "scalars", false, "enable passive scalars");
   const bool fixed_fluid = pin->GetOrAddBoolean("physics", "fixed_fluid", false,
                                                 "Freeze the fluid background");
+  const bool kinematic_advection = pin->GetOrAddBoolean(
+      "physics", "kinematic_advection", false,
+      "Advect material densities and passive scalars while freezing the bulk state");
   const bool do_lasers = pin->GetOrAddBoolean("physics", "lasers", false,
                                               "Laser ray tracing and energy deposition");
   const bool do_multigroup_diffusion =
@@ -98,13 +107,21 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
                            "Enable prescribed sources as a function of time");
   const bool do_tracers =
       pin->GetOrAddBoolean("physics", "tracers", false, "Enable tracer particles");
+  const bool do_resistivity = pin->GetOrAddBoolean(
+      "physics", "resistivity", false, "Enable Ohmic resistivity (requires MHD)");
 
   // check for compatibility
+  if (do_thinc) PARTHENON_REQUIRE(do_hydro, "THINC requires hydro.");
   if (do_strength) PARTHENON_REQUIRE(do_hydro, "Strength requires hydro.")
   if (do_mix) PARTHENON_REQUIRE(do_hydro, "Mix requires hydro.")
   if (do_tn) PARTHENON_REQUIRE(do_hydro, "TN requires hydro.")
   if (do_scalars) PARTHENON_REQUIRE(do_hydro, "Scalars currently require hydro.")
   if (fixed_fluid) PARTHENON_REQUIRE(do_hydro, "Fixed fluid config. requires hydro.")
+  if (kinematic_advection) {
+    PARTHENON_REQUIRE(do_hydro, "Kinematic advection requires hydro.");
+    PARTHENON_REQUIRE(!fixed_fluid,
+                      "Kinematic advection and fixed fluid are mutually exclusive.");
+  }
   if (do_multigroup_diffusion)
     PARTHENON_REQUIRE(do_hydro, "Multigroup diffusion requires hydro.")
   if (do_radiation_transport)
@@ -112,17 +129,24 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   PARTHENON_REQUIRE(
       !(do_multigroup_diffusion && do_radiation_transport),
       "Multigroup diffusion and radiation transport cannot both be enabled.")
-  PARTHENON_REQUIRE(!(do_ionization && do_radiation_transport),
-                    "Radiation transport with ionization is not yet supported.")
   if (do_levelsets) PARTHENON_REQUIRE(do_hydro, "Levelsets config. requires hydro.")
   if (do_gravity) PARTHENON_REQUIRE(do_hydro, "Gravity config. requires hydro.")
   if (do_ionization) PARTHENON_REQUIRE(do_hydro, "Ionization requires hydro.");
   if (do_lasers) PARTHENON_REQUIRE(do_ionization, "Lasers requires ionization.");
   if (do_prescribed_sources)
     PARTHENON_REQUIRE(do_hydro, "Prescribed sources requires hydro.");
+  const bool do_mhd =
+      pin->GetOrAddBoolean("physics", "mhd", false,
+                           "Evolve the ideal MHD equations with constrained transport");
+  if (do_mhd) {
+    PARTHENON_REQUIRE(do_hydro, "MHD requires hydro.");
+    PARTHENON_REQUIRE(!do_mix, "MHD with the BHR mix model is not yet supported.");
+  }
+  if (do_resistivity) PARTHENON_REQUIRE(do_mhd, "Resistivity requires MHD.");
 
   // add options to params
   riot->AddParam("do_hydro", do_hydro);
+  riot->AddParam("do_thinc", do_thinc);
   riot->AddParam("do_strength", do_strength);
   riot->AddParam("do_mix", do_mix);
   riot->AddParam("do_tn", do_tn);
@@ -133,11 +157,13 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   riot->AddParam("curvilinear", parthenon::IsCoord<parthenon::UniformSpherical>() ||
                                     parthenon::IsCoord<parthenon::UniformCylindrical>());
   riot->AddParam("fixed_fluid", fixed_fluid);
+  riot->AddParam("kinematic_advection", kinematic_advection);
   riot->AddParam("do_multigroup_diffusion", do_multigroup_diffusion);
   riot->AddParam("do_radiation_transport", do_radiation_transport);
   riot->AddParam("do_ionization", do_ionization);
   riot->AddParam("do_prescribed_sources", do_prescribed_sources);
   riot->AddParam("do_tracers", do_tracers);
+  riot->AddParam("do_resistivity", do_resistivity);
 
   // determine riot verbosity
   const bool verbose = pin->GetOrAddBoolean("riot", "verbose", true);
@@ -149,10 +175,10 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
 
   // add a field to track which blocks are active
   bool sparse_physics = pin->GetOrAddBoolean("physics", "sparse_physics", true);
-  if (do_multigroup_diffusion || do_radiation_transport || do_ionization) {
+  if (do_multigroup_diffusion || do_radiation_transport || do_ionization || do_mhd) {
     if (sparse_physics)
-      PARTHENON_WARN(
-          "sparse_physics being disabled because a global solver is being used.");
+      PARTHENON_WARN("sparse_physics being disabled because a global solver or MHD is "
+                     "being used.");
     sparse_physics = false;
     pin->SetBoolean("physics", "sparse_physics", sparse_physics);
   }
@@ -175,7 +201,16 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   if (do_hydro) {
     auto mat_pkg = Materials::Initialize(pin.get());
     packages.Add(mat_pkg);
-    packages.Add(Hydro::Initialize(pin.get(), mat_pkg.get()));
+    if (do_thinc) packages.Add(THINC::Initialize(pin.get()));
+    auto hydro_pkg = Hydro::Initialize(pin.get(), mat_pkg.get());
+    packages.Add(hydro_pkg);
+  }
+  if (do_resistivity) {
+    auto resistivity_pkg = Resistivity::Initialize(pin.get());
+    packages.Add(resistivity_pkg);
+    if (resistivity_pkg->Param<bool>("implicit")) {
+      OperatorSplitTasks.push_back(Resistivity::ResistiveStep);
+    }
   }
   if (do_strength)
     packages.Add(Strength::Initialize(pin.get(), packages.Get("materials").get()));
@@ -214,11 +249,24 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
     riot->AddParam("do_explicit", do_explicit);
     riot->AddParam("do_jacobi", do_jacobi);
     if (do_explicit) {
-      packages.Add(Explicit::Initialize(pin.get(), materials));
-      OperatorSplitTasks.push_back(&Explicit::ExplicitTasks);
+      if (do_ionization) {
+        packages.Add(
+            Explicit::Initialize<ccbulk::electron_temperature>(pin.get(), materials));
+        OperatorSplitTasks.push_back(
+            &Explicit::ExplicitTasks<ccbulk::electron_temperature>);
+      } else {
+        packages.Add(Explicit::Initialize<ccbulk::temperature>(pin.get(), materials));
+        OperatorSplitTasks.push_back(&Explicit::ExplicitTasks<ccbulk::temperature>);
+      }
     } else if (do_jacobi) {
-      packages.Add(Jacobi::Initialize(pin.get(), materials));
-      OperatorSplitTasks.push_back(&Jacobi::JacobiTasks);
+      if (do_ionization) {
+        packages.Add(
+            Jacobi::Initialize<ccbulk::electron_temperature>(pin.get(), materials));
+        OperatorSplitTasks.push_back(&Jacobi::JacobiTasks<ccbulk::electron_temperature>);
+      } else {
+        packages.Add(Jacobi::Initialize<ccbulk::temperature>(pin.get(), materials));
+        OperatorSplitTasks.push_back(&Jacobi::JacobiTasks<ccbulk::temperature>);
+      }
     }
   }
   if (do_levelsets) {
@@ -239,6 +287,8 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
     OperatorSplitTasks.push_back(PrescribedSources::Step);
   }
   if (do_gravity) packages.Add(Gravity::Initialize(pin.get()));
+
+  riot_plugins::Plugins::Initialize(pin.get(), packages);
 
   // Problem-specific package object
   packages.Add(ProblemPackage(pin.get()));

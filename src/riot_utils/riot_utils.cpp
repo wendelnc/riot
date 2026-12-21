@@ -14,12 +14,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <spiner/databox.hpp>
 
 #include <interface/metadata.hpp>
+#include <parthenon/driver.hpp>
 #include <parthenon/package.hpp>
 
 #include "riot_utils.hpp"
@@ -85,6 +88,22 @@ VarNamePairList GetAssociatedVars(MeshBlockData<Real> *bd,
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn  VarNamePairList RiotUtils::GetPrimitiveAssociatedVars
+//! \brief
+VarNamePairList GetPrimitiveAssociatedVars(MeshData<Real> *md,
+                                           const Metadata::FlagCollection &flags) {
+  auto [flagged_vars, assoc_vars] = GetAssociatedVars(md, flags);
+  std::vector<std::string> conserved_vars, prims_vars;
+  for (int n = 0; n < flagged_vars.size(); n++) {
+    if (flagged_vars[n] != assoc_vars[n]) {
+      conserved_vars.push_back(flagged_vars[n]);
+      prims_vars.push_back(assoc_vars[n]);
+    }
+  }
+  return std::make_pair(conserved_vars, prims_vars);
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn  std::vector<std::string> RiotUtils::GetUnsplitVarNames
 //! \brief
 std::vector<std::string> GetUnsplitVarNames(Mesh *pmesh) {
@@ -97,6 +116,40 @@ std::vector<std::string> GetUnsplitVarNames(Mesh *pmesh) {
     varnames.push_back(block_active_flag);
   }
   return varnames;
+}
+
+void AddMultigridSolverContainers(Mesh *pmesh, const int i, const std::string &label,
+                                  const std::vector<std::string> &fields) {
+  for (int level = pmesh->GetGMGMinLevel(); level <= pmesh->GetGMGMaxLevel(); ++level) {
+    auto partitions = pmesh->GetMultigridBlockPartitions(level);
+    if (i >= partitions.size()) continue;
+    auto &md_base_mg = pmesh->mesh_data.Add("base", partitions[i]);
+    pmesh->mesh_data.Add(label, md_base_mg, fields);
+  }
+}
+
+parthenon::TaskID
+AddOperatorSplitFinalizeTasks(parthenon::TaskList &tl, parthenon::TaskID dependency,
+                              std::shared_ptr<MeshData<Real>> &md_derived,
+                              std::shared_ptr<MeshData<Real>> &md_comm) {
+  using parthenon::Update::FillDerived;
+  using parthenon::Update::PreCommFillDerived;
+  auto *pmesh = md_derived->GetMeshPointer();
+  auto int_derived =
+      tl.AddTask(dependency, PreCommFillDerived<MeshData<Real>>, md_derived.get());
+  auto set_bc = parthenon::AddBoundaryExchangeTasks<parthenon::BoundaryType::any>(
+      int_derived, tl, md_comm, pmesh->multilevel);
+  return tl.AddTask(set_bc, FillDerived<MeshData<Real>>, md_derived.get());
+}
+
+parthenon::TaskID
+AddOperatorSplitFinalizeTasks(parthenon::TaskList &tl, parthenon::TaskID dependency,
+                              std::shared_ptr<MeshData<Real>> &md_base) {
+  namespace mdname = riot::container_names;
+  auto *pmesh = md_base->GetMeshPointer();
+  auto &mu0 = pmesh->mesh_data.AddShallow(mdname::u0, md_base,
+                                          pmesh->mesh_data.GetCreationFields(mdname::u0));
+  return AddOperatorSplitFinalizeTasks(tl, dependency, md_base, mu0);
 }
 
 auto UniformlyResampleTimeSeries(const parthenon::HostArray2D<Real> &table,
