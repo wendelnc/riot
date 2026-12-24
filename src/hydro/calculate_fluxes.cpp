@@ -594,7 +594,7 @@ ThincFaceStates(const Pack_t &v, const ThPack_t &vth, const IdxRange &idx_range,
 template <parthenon::CoordinateDirection DIR, 
           typename IdxRange, typename Delta, typename SetBulk, typename SumBulk>
 KOKKOS_INLINE_FUNCTION void
-set_sound_and_update_velocity(const int lm_dir, const IdxRange &idx_range, Delta delta,
+set_sound_and_update_velocity(const IdxRange &idx_range, Delta delta,
                   SetBulk &set_bulk_minus, SetBulk &set_bulk_plus,
                   const SumBulk &sum_bulk_minus, const SumBulk &sum_bulk_plus) {
   namespace ccbulk = cell_variables::cell_averaged::bulk;
@@ -622,60 +622,27 @@ set_sound_and_update_velocity(const int lm_dir, const IdxRange &idx_range, Delta
     // const Real coeff = std::max(SAFETY, std::min(std::max(Ma_L, Ma_R), 1.0));
                         
     const Real coeff = std::min(std::max(Ma_L, Ma_R), 1.0);
-
-    if (lm_dir == 1) { 
-
-      if constexpr (DIR == X1DIR) {
-        const Real vL = set_bulk_plus(ccbulk::velocity(0), kji_L);
-        const Real vR = set_bulk_minus(ccbulk::velocity(0), kji_R);
-        const Real vavg = 0.5 * (vL + vR);
-        const Real dv   = 0.5 * (vL - vR);
-        set_bulk_plus(ccbulk::velocity(0), kji_L) = vavg + coeff * dv;
-        set_bulk_minus(ccbulk::velocity(0), kji_R) = vavg - coeff * dv;
-
-      } else if constexpr (DIR == X2DIR) {
-        const Real vL = set_bulk_plus(ccbulk::velocity(1), kji_L);
-        const Real vR = set_bulk_minus(ccbulk::velocity(1), kji_R);
-        const Real vavg = 0.5 * (vL + vR);
-        const Real dv   = 0.5 * (vL - vR);
-        set_bulk_plus(ccbulk::velocity(1), kji_L) = vavg + coeff * dv;
-        set_bulk_minus(ccbulk::velocity(1), kji_R) = vavg - coeff * dv;
-
-      } else if constexpr (DIR == X3DIR) {
-        const Real vL = set_bulk_plus(ccbulk::velocity(2), kji_L);
-        const Real vR = set_bulk_minus(ccbulk::velocity(2), kji_R);
-        const Real vavg = 0.5 * (vL + vR);
-        const Real dv   = 0.5 * (vL - vR);
-        set_bulk_plus(ccbulk::velocity(2), kji_L) = vavg + coeff * dv;
-        set_bulk_minus(ccbulk::velocity(2), kji_R) = vavg - coeff * dv;
-      }
-
-    }
-
-    if (lm_dir == 3) {
       
-      Real vL = set_bulk_plus(ccbulk::velocity(0), kji_L);
-      Real vR = set_bulk_minus(ccbulk::velocity(0), kji_R);
-      Real vavg = 0.5 * (vL + vR);
-      Real dv   = 0.5 * (vL - vR);
-      set_bulk_plus(ccbulk::velocity(0), kji_L) = vavg + coeff * dv;
-      set_bulk_minus(ccbulk::velocity(0), kji_R) = vavg - coeff * dv;
+    Real vL = set_bulk_plus(ccbulk::velocity(0), kji_L);
+    Real vR = set_bulk_minus(ccbulk::velocity(0), kji_R);
+    Real vavg = 0.5 * (vL + vR);
+    Real dv   = 0.5 * (vL - vR);
+    set_bulk_plus(ccbulk::velocity(0), kji_L) = vavg + coeff * dv;
+    set_bulk_minus(ccbulk::velocity(0), kji_R) = vavg - coeff * dv;
 
-      vL = set_bulk_plus(ccbulk::velocity(1), kji_L);
-      vR = set_bulk_minus(ccbulk::velocity(1), kji_R);
-      vavg = 0.5 * (vL + vR);
-      dv   = 0.5 * (vL - vR);
-      set_bulk_plus(ccbulk::velocity(1), kji_L) = vavg + coeff * dv;
-      set_bulk_minus(ccbulk::velocity(1), kji_R) = vavg - coeff * dv;
+    vL = set_bulk_plus(ccbulk::velocity(1), kji_L);
+    vR = set_bulk_minus(ccbulk::velocity(1), kji_R);
+    vavg = 0.5 * (vL + vR);
+    dv   = 0.5 * (vL - vR);
+    set_bulk_plus(ccbulk::velocity(1), kji_L) = vavg + coeff * dv;
+    set_bulk_minus(ccbulk::velocity(1), kji_R) = vavg - coeff * dv;
 
-      vL = set_bulk_plus(ccbulk::velocity(2), kji_L);
-      vR = set_bulk_minus(ccbulk::velocity(2), kji_R);
-      vavg = 0.5 * (vL + vR);
-      dv   = 0.5 * (vL - vR);
-      set_bulk_plus(ccbulk::velocity(2), kji_L) = vavg + coeff * dv;
-      set_bulk_minus(ccbulk::velocity(2), kji_R) = vavg - coeff * dv;
-
-    }
+    vL = set_bulk_plus(ccbulk::velocity(2), kji_L);
+    vR = set_bulk_minus(ccbulk::velocity(2), kji_R);
+    vavg = 0.5 * (vL + vR);
+    dv   = 0.5 * (vL - vR);
+    set_bulk_plus(ccbulk::velocity(2), kji_L) = vavg + coeff * dv;
+    set_bulk_minus(ccbulk::velocity(2), kji_R) = vavg - coeff * dv;
 
   });
 }
@@ -695,7 +662,7 @@ void CalculateFluxesImpl(MeshData<Real> *md, const Pack_t &v, const StrPack_t &v
                          const SlopeLimits slope_limits, const RiemannSolver rsolver_tag,
                          const bool store_vf, const StrengthArr &mat_strength,
                          const bool do_viscosity, const bool do_electrons, 
-                         const bool do_lm_correction, const int lm_dir) {
+                         const bool do_lm_correction) {
   namespace ccbulk = cell_variables::cell_averaged::bulk;
   namespace ccmat = cell_variables::cell_averaged::mat;
   namespace cm = cell_variables::material_averaged;
@@ -915,7 +882,7 @@ void CalculateFluxesImpl(MeshData<Real> *md, const Pack_t &v, const StrPack_t &v
         constexpr int dir = static_cast<int>(DIR);
         if (do_lm_correction) {
           set_sound_and_update_velocity<DIR>(
-            lm_dir, idx_range, delta, set_bulk_minus, set_bulk_plus, sum_bulk_minus, sum_bulk_plus);
+            idx_range, delta, set_bulk_minus, set_bulk_plus, sum_bulk_minus, sum_bulk_plus);
         }
         switch (rsolver_tag) {
         case RiemannSolver::hllc:
@@ -1040,7 +1007,6 @@ TaskStatus CalculateFluxes(MeshData<Real> *md) {
   const bool do_strength = pm->packages.Get("riot")->Param<bool>("do_strength");
   if (do_strength) rsolver_tag = RiemannSolver::strong;
   const bool do_lm_correction = options->Param<bool>("lm_correction");
-  const int lm_dir = options->Param<int>("lm_dir");
   const bool do_mhd = options->Param<bool>("do_mhd");
   if (do_mhd) rsolver_tag = RiemannSolver::hlld;
   const bool store_vf = options->Param<bool>("store_vf");
@@ -1093,15 +1059,15 @@ TaskStatus CalculateFluxes(MeshData<Real> *md) {
 
   CalculateFluxesDir<X1DIR>(do_thinc, md, v, vstr, vth, adv, recon_tag, vfrac_recon_tag,
                             slope_limits, rsolver_tag, store_vf, mat_strength,
-                            do_viscosity, do_ionization, do_lm_correction, lm_dir);
+                            do_viscosity, do_ionization, do_lm_correction);
   if (ndim > 1)
     CalculateFluxesDir<X2DIR>(do_thinc, md, v, vstr, vth, adv, recon_tag, vfrac_recon_tag,
                               slope_limits, rsolver_tag, store_vf, mat_strength,
-                              do_viscosity, do_ionization, do_lm_correction, lm_dir);
+                              do_viscosity, do_ionization, do_lm_correction);
   if (ndim > 2)
     CalculateFluxesDir<X3DIR>(do_thinc, md, v, vstr, vth, adv, recon_tag, vfrac_recon_tag,
                               slope_limits, rsolver_tag, store_vf, mat_strength,
-                              do_viscosity, do_ionization, do_lm_correction, lm_dir);
+                              do_viscosity, do_ionization, do_lm_correction);
 
   return TaskStatus::complete;
 }
