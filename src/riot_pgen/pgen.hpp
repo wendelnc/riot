@@ -49,6 +49,7 @@ using namespace parthenon::package::prelude;
   PROBLEM(region_pgen)                                                                   \
   PROBLEM(rm)                                                                            \
   PROBLEM(rt)                                                                            \
+  PROBLEM(dit)                                                                           \
   PROBLEM(shock_tube)                                                                    \
   PROBLEM(taylor_green)                                                                  \
   PROBLEM(tn_test)

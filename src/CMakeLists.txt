@@ -103,6 +103,7 @@ set (SRC_LIST
 
   riot_pgen/conduction_analytic.cpp
   riot_pgen/conduction_analytic.hpp
+  riot_pgen/decaying_isotropic_turbulence.cpp
   riot_pgen/ei_relax.cpp
   riot_pgen/ei_relax.hpp
   riot_pgen/gacc.cpp
