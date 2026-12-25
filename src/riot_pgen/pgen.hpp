@@ -50,6 +50,7 @@ using namespace parthenon::package::prelude;
   PROBLEM(rm)                                                                            \
   PROBLEM(rt)                                                                            \
   PROBLEM(dit)                                                                           \
+  PROBLEM(kh_thornber)                                                                   \
   PROBLEM(shock_tube)                                                                    \
   PROBLEM(taylor_green)                                                                  \
   PROBLEM(tn_test)
